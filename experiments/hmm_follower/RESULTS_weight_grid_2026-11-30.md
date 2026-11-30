@@ -124,7 +124,14 @@ true section.
 | sureness, linear a 0.25 (sureness session) | 0.806 | 0.848 | 0.781 | 0 | −0.013 | 0.32 | 5/11 |
 | sureness, sigmoid a 1 b 0.5 | 0.791 | 0.833 | 0.766 | 0 | −0.028 | 0.21 | 5/10 |
 | sureness, ReLU t −1 | 0.727 | 0.747 | 0.715 | 2 | −0.092 | 0.0003 | 2/14 |
-| section rule (melody 0.25 in horn solos) | *pending: needs the runner committed* | | | | | | |
+| section rule, live (best fixed + melody 0.25 in horn solos) | 0.818 | 0.864 | 0.791 | 0 | −0.001 | 0.82 | 8/8 |
+| section rule, true section | 0.818 | 0.864 | 0.791 | 0 | −0.001 | 0.78 | 8/8 |
+
+Section rule (run 11-30, `run_weight_grid.py` at 86cf449, frames `melody_evidence/runs/hmmf_wrule_test`): 0.004 below
+best fixed; by section head 0.932, horn solos 0.859 (best fixed 0.863), other solos 0.716. So lowering melody in horn
+solos hurts horn solos on test, the opposite of train. The live section (from the follower's own place) differs from
+the true section at only 0.7 % of checks, so live and true give the same score. Check: best fixed run through the rule
+runner is bit-identical to the grid run's best fixed on 32/32 takes.
 
 By section (best fixed vs B5+v2): heads 0.938 vs 0.925 (+0.013, p 0.05, 12 songs better / 4 worse), horn solos
 0.863 vs 0.864, other solos 0.720 vs 0.722, other 0.919 vs 0.910.
@@ -137,12 +144,13 @@ too few to tell +0.003 from zero.
 
 - Hand-tuning finds one real effect: **B5+v2 trusts its cues too much, rhythm most of all.** Halving the rhythm weight
   (harmony 1, rhythm 0.5, melody 0.5) cuts lost training takes from 14 to 1 and raises training bar accuracy from
-  0.771 to 0.812. The overall size of the evidence has a clear sweet spot (about half of B5+v2's), which says the
-  follower double-counts evidence that repeats from one 50 ms update to the next.
+  0.771 to 0.812. The overall size of the evidence has a clear sweet spot (about half of B5+v2's). Our reading (not
+  yet tested directly): each cue judges a window much longer than one 50 ms update, so the follower counts the same
+  notes many times, becomes too sure, and cannot recover once it is sure of a wrong bar.
 - On the test set it is +0.003 (0.822 vs 0.819), not significant: there were no lost takes there to rescue. It loses
   nothing anywhere, so it is a safe new default.
 - **Per-section weights are not worth a rule:** one fixed setting wins in every section, and the only section-specific
-  preference (melody 0.25 in horn solos) is worth ≈ +0.001.
+  preference (melody 0.25 in horn solos) is worth ≈ +0.001 on train and −0.004 against best fixed on test.
 - The automatic schemes tried this month (global z-score, sureness weighting, melody off in solos) all score at or
   below fixed B5+v2 on test. Everything points to the same thing: **the gains are in not getting lost** (tempo model
   vs evidence size, recovery), not in re-balancing cues moment to moment.
