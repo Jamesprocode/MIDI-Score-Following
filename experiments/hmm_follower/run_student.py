@@ -78,6 +78,20 @@ def parse_student(text):
     return label, how(parts[0], int(parts[1]), float(parts[2]), int(parts[3]))
 
 
+def other_run(old, new):
+    """The result-changing fields in which two shard records of one --out differ ([]: the same run). File paths are
+    compared by their last two parts: on ICE every shard runs from its own copy of the code, so the folders differ."""
+    def named(record):
+        return {key: "/".join(Path(value).parts[-2:]) if value else "" for key, value in record["resources"].items()}
+    differ = [key for key in ("mode", "followers", "split", "protocols", "takes", "shards")
+              if old.get(key) != new.get(key)]
+    if Path(str(old.get("horns"))).name != Path(str(new.get("horns"))).name:
+        differ.append("horns")
+    if named(old) != named(new):
+        differ.append("resources")
+    return differ
+
+
 @functools.lru_cache(maxsize=None)
 def read_params(path):
     return json.loads(Path(path).read_text())
@@ -166,10 +180,8 @@ def main():
     frames = args.out / "frames"
     frames.mkdir(parents=True, exist_ok=True)
     for other in sorted(args.out.glob("run_s*.json")):     # every shard of one folder must be the same run
-        old = json.loads(other.read_text())
-        differ = [key for key in ("mode", "followers", "horns", "resources", "split", "protocols", "takes", "shards")
-                  if old.get(key) != record.get(key)]
-        if differ:
+        differ = other_run(json.loads(other.read_text()), record)
+        if differ and other.name != f"run_s{k}.json":
             raise SystemExit(f"{other} describes another run (differs in {differ}); use a new --out")
     check_record(args.out / f"run_s{k}.json", record)
 

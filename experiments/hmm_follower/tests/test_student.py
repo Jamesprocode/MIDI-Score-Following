@@ -95,6 +95,31 @@ class Pieces(unittest.TestCase):
         np.testing.assert_array_equal(got["matters"][:, 0], [False, True, True, False, True, False, True])
 
 
+class Shards(unittest.TestCase):
+    def test_shards_of_one_folder_must_be_one_run(self):
+        """Two shard records are the same run when only their folders differ (each ICE shard has its own copy of the
+        code); other settings, another fit or another checkpoint are refused."""
+        from hmm_follower.run_student import other_run
+
+        def record(code, **change):
+            base = {"mode": "whole", "followers": {"hmm_s1": {"student": {"step": 1.}, "student_params": {"sha256": "a"}}},
+                    "horns": f"{code}/data/horn_sets/crepe_all", "split": "train", "protocols": ["async", "sync"],
+                    "takes": [], "shards": 20,
+                    "resources": {"checkpoint": "/scratch/runs/lakh_r3b/best_model.pt",
+                                  "melody_params": f"{code}/experiments/melody_evidence/params/crepe_split",
+                                  "lead_sheets": "/scratch/data/JazzSAMBA-MIDI", "scaling_params": ""}}
+            return {**base, **change}
+        self.assertEqual(other_run(record("/runs/st_s0/code"), record("/runs/st_s7/code")), [])
+        self.assertEqual(other_run(record("/a"), record("/a", shards=10)), ["shards"])
+        self.assertEqual(other_run(record("/a"), record("/a", split="test")), ["split"])
+        other_fit = {"hmm_s1": {"student": {"step": 1.}, "student_params": {"sha256": "b"}}}
+        self.assertEqual(other_run(record("/a"), record("/a", followers=other_fit)), ["followers"])
+        other = record("/a")
+        other["resources"] = {**other["resources"], "melody_params": "/a/experiments/melody_evidence/params/crepe_cv5"}
+        self.assertEqual(other_run(record("/a"), other), ["resources"])
+        self.assertEqual(other_run(record("/a"), record("/a", horns="raw")), ["horns"])
+
+
 class Fitting(unittest.TestCase):
     def test_counts_recover_a_known_chain(self):
         takes, transition = made_up_takes()
