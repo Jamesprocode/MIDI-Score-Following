@@ -1,0 +1,293 @@
+"""Fine-tune the Lakh-trained timing network (lakh_r3b) on JazzSAMBA's training songs, then score beat tracking on
+the test songs only. Beyond the strict Maezawa replication: our own experiment (2026-12-03).
+
+Data (real_data.samba_takes: recorded piano MIDI only, the follower's rhythm input; sync takes with the timing
+repair; the official split, as samba_split.py):
+  train   official train songs (40 click + 20 live = 60 songs, 120 takes), minus the inner validation songs
+  inner   --val-songs train songs (both takes), chosen with --seed, to pick the epoch (early stopping). The test
+          songs are never used to choose anything
+  test    official val + test songs (10 click + 6 live = 16 songs, 32 takes), scored once at the end
+Labels: beat and bar phase per frame (32 bins each) from the annotated bars, beats splitting each bar evenly by the
+numerator (exact on click takes; on live takes the bar lines are hand-placed every 2-8 bars). Frames outside the
+annotated span are masked.
+
+Choices (ours):
+  - start from lakh_r3b's weights and train every layer; Adam, linear warm-up then cosine decay, gradients clipped
+    at 0.5 by value (as lakh_r3b)
+  - training items: a random --crop-seconds excerpt of a take with the 6.4 s before it as unlabelled context (as
+    lakh_r3b), time-stretched by a random factor in [1 - stretch, 1 + stretch] (the notes, labels and BPM condition
+    move together); BPM condition given with probability 0.5 (as Lakh training), at the local annotated tempo
+  - the epoch is chosen by the inner validation loss (beat + bar cross-entropy, BPM condition given), as lakh_r3b
+    is chosen by its validation loss
+  - final test: the base (lakh_r3b) and the fine-tuned best checkpoint, each with the BPM condition at the played
+    tempo (median annotated beat, as analyze_samba.py / samba_breakdown) and withheld
+
+Resumable (PACE ICE contract): ckpt_latest.pt in --out; SIGUSR1/SIGTERM save and exit 0; DONE when finished.
+Curves and the test table go to W&B (project midi-score-following).
+
+  python finetune_samba.py --samba DIR --init runs/lakh_r3b/best_model.pt --out $RUN_DIR
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+import wandb
+
+from eval_real import phase_labels, run_take
+from train_lakh import pad_batch, save_state, scheduled_lr
+from yamaha_timing.lakh import IGNORE_INDEX, SynthesisConfig, crop_example, rasterize
+from yamaha_timing.real_data import samba_takes
+from yamaha_timing.training import load_checkpoint, masked_phase_loss, save_checkpoint
+
+STOP = {"signal": None}
+SETTINGS = ("epochs", "lr", "warmup_steps", "min_lr", "batch_size", "crop_seconds", "stretch", "val_songs",
+            "clip", "seed")
+HEADLINE = ("beat_f_measure", "beat_cmlt", "beat_amlt", "downbeat_f_measure", "downbeat_cmlt", "bar_acc",
+            "bar_acc_within1", "beat_acc", "bar_loss", "beat_loss")
+
+
+def played_bpm(take):
+    """Median annotated beat as beats per minute (analyze_samba.py's BPM condition)."""
+    return float(60 / np.median(np.diff(take.beats)))
+
+
+def render(take, rng, timing, stretch, max_note):
+    """One training example of a real take, in the format of lakh.render_example (with the silent lead-in)."""
+    s = rng.uniform(1 - stretch, 1 + stretch)
+    onsets, offsets = take.onsets * s, np.minimum(take.offsets, take.onsets + max_note) * s
+    beats, downbeats, span_end = take.beats * s, take.downbeats * s, take.span[1] * s
+    rate = timing.frame_rate
+    frames = int(math.ceil(max(span_end, offsets.max()) * rate)) + 1
+    roll = rasterize(onsets, offsets, take.pitches, frames, rate, timing.midi_low, timing.input_pitches)
+    times = np.arange(frames) / rate
+    beat = phase_labels(times, beats, timing.beat_bins, end=span_end)
+    bar = phase_labels(times, downbeats, timing.bar_bins, end=span_end)
+    mask = (beat >= 0) & (bar >= 0)
+    beat[~mask], bar[~mask] = IGNORE_INDEX, IGNORE_INDEX
+    edges = np.append(beats, span_end)
+    i = np.clip(np.searchsorted(edges, times, side="right") - 1, 0, len(edges) - 2)
+    bpm = (60 / np.diff(edges))[i].astype(np.float32)
+    given = rng.random() < 0.5
+    lead = timing.context_frames - 1
+    pad = lambda values, fill: np.concatenate((np.full(lead, fill, dtype=values.dtype), values))
+    return {"roll": np.concatenate((np.zeros((lead, roll.shape[1]), np.uint8), roll)),
+            "beat": pad(beat.astype(np.int64), IGNORE_INDEX), "bar": pad(bar.astype(np.int64), IGNORE_INDEX),
+            "mask": pad(mask, False), "bpm": pad(bpm, np.float32(120.0)),
+            "hint_valid": pad(np.full(frames, given), False), "beats": pad(times.astype(np.float32), np.float32(0))}
+
+
+class TakeExamples(Dataset):
+    """Item (epoch, index) -> one cropped, stretched excerpt; the key fixes the randomness (resumable)."""
+
+    def __init__(self, takes, timing, args):
+        self.takes, self.timing, self.args = takes, timing, args
+        self.crop = round(args.crop_seconds * timing.frame_rate)
+        self.max_note = SynthesisConfig().max_note_seconds
+
+    def __len__(self):
+        return len(self.takes)
+
+    def __getitem__(self, key):
+        epoch, index = key
+        rng = np.random.default_rng([self.args.seed, epoch, index])
+        example = render(self.takes[index], rng, self.timing, self.args.stretch, self.max_note)
+        example = crop_example(example, rng, self.crop, self.timing.context_frames - 1)
+        if not example["mask"].any():  # an excerpt before the annotations start: take the take's start instead
+            example = render(self.takes[index], rng, self.timing, self.args.stretch, self.max_note)
+            example = {k: v[:self.timing.context_frames - 1 + self.crop] for k, v in example.items()}
+        example["roll"] = example["roll"].astype(np.float32)
+        return {name: torch.from_numpy(np.ascontiguousarray(example[name]))
+                for name in ("roll", "beat", "bar", "mask", "bpm", "hint_valid")}
+
+    def epoch_keys(self, epoch):
+        rng = np.random.default_rng([self.args.seed, epoch])
+        return [(epoch, int(i)) for i in rng.permutation(len(self.takes))]
+
+
+def score(model, takes, device, conditions):
+    """Per take and condition: eval_real.run_take's beat/downbeat metrics and frame phase scores."""
+    model.eval()
+    max_note = SynthesisConfig().max_note_seconds
+    rows = []
+    for take in takes:
+        for condition in conditions:
+            bpm = played_bpm(take) if condition == "played" else None
+            result, _ = run_take(model, take, bpm, device, max_note)
+            rows.append({"take": f"{take.info['protocol']}/{take.name}", "protocol": take.info["protocol"],
+                         "split": take.info["split"], "meter": take.info["meter"], "hint": condition,
+                         "played_bpm": round(played_bpm(take), 2), **{k: float(v) for k, v in result.items()}})
+    model.train()
+    return rows
+
+
+def mean_rows(rows, keys=HEADLINE):
+    return {k: float(np.nanmean([r[k] for r in rows])) for k in keys}
+
+
+def split_takes(args):
+    takes = [t for t in samba_takes(args.samba) if "excluded" not in t.info]
+    train = [t for t in takes if t.info["split"] == "train"]
+    test = [t for t in takes if t.info["split"] in ("val", "test")]
+    songs = sorted({(t.info["protocol"], t.info["song"]) for t in train})
+    rng = np.random.default_rng(args.seed)
+    inner = {songs[i] for i in rng.choice(len(songs), size=args.val_songs, replace=False)}
+    val = [t for t in train if (t.info["protocol"], t.info["song"]) in inner]
+    train = [t for t in train if (t.info["protocol"], t.info["song"]) not in inner]
+    return train, val, test
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--samba", type=Path, required=True)
+    parser.add_argument("--init", type=Path, required=True, help="lakh_r3b best_model.pt")
+    parser.add_argument("--out", type=Path, default=Path(os.environ.get("RUN_DIR", "runs/samba_ft")))
+    parser.add_argument("--epochs", type=int, default=150)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--min-lr", type=float, default=1e-6)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--crop-seconds", type=float, default=120)
+    parser.add_argument("--stretch", type=float, default=0.1)
+    parser.add_argument("--val-songs", type=int, default=6)
+    parser.add_argument("--stop-patience", type=int, default=30)
+    parser.add_argument("--clip", type=float, default=0.5)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--limit", type=int, default=0, help="smoke tests: this many takes per set")
+    parser.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+    args = parser.parse_args()
+    for name in ("SIGUSR1", "SIGTERM"):
+        signal.signal(getattr(signal, name), lambda signum, _: STOP.update(signal=signal.Signals(signum).name))
+    device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available()
+                          else "cpu" if args.device == "auto" else args.device)
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    train, val, test = split_takes(args)
+    if args.limit:
+        train, val, test = train[:args.limit], val[:args.limit], test[:args.limit]
+    model, provenance = load_checkpoint(args.init, "cpu")
+    model = model.to(device).train()
+    timing = model.config
+    data = TakeExamples(train, timing, args)
+    steps_per_epoch = math.ceil(len(train) / args.batch_size)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    state = {"epoch": 0, "steps": 0, "best_val": math.inf, "bad_epochs": 0, "history": []}
+
+    latest = args.out / "ckpt_latest.pt"
+    if latest.exists():
+        saved = torch.load(latest, map_location="cpu", weights_only=True)
+        changed = {k: (saved["args"][k], getattr(args, k)) for k in SETTINGS if saved["args"][k] != getattr(args, k)}
+        if changed:
+            raise SystemExit(f"{latest} was trained with other settings (saved, now): {changed}; use a new --out")
+        model.load_state_dict(saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        torch.set_rng_state(saved["torch_rng"])
+        if device.type == "cuda" and saved.get("cuda_rng"):
+            torch.cuda.set_rng_state_all(saved["cuda_rng"])
+        state = {k: saved[k] for k in state}
+        print(json.dumps({"resumed": str(latest), "epoch": state["epoch"]}), flush=True)
+    sets = {"train_takes": len(train), "inner_val_takes": len(val), "test_takes": len(test),
+            "inner_val": sorted({t.info["protocol"] + "/" + t.info["song"] for t in val}),
+            "test_songs": sorted({t.info["protocol"] + "/" + t.info["song"] for t in test})}
+    print(json.dumps({"device": str(device), **sets, "init_epoch": provenance.get("epoch")}), flush=True)
+    (args.out / "sets.json").write_text(json.dumps(sets, indent=1))
+    wandb.init(project="midi-score-following", job_type="finetune_samba",
+               config={**{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+                       **{k: v for k, v in sets.items() if k.endswith("takes")}, "model": timing.to_dict()})
+
+    def checkpoint(reason):
+        save_state(latest, {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                            "torch_rng": torch.get_rng_state(),
+                            "cuda_rng": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+                            "args": {k: getattr(args, k) for k in SETTINGS}, "reason": reason, **state})
+
+    if state["epoch"] == 0 and not state["history"]:  # the base model on the inner validation songs, for reference
+        base = mean_rows(score(model, val, device, ("played",)))
+        state["history"].append({"epoch": -1, **base})
+        print(json.dumps({"base_inner_val": base}), flush=True)
+        wandb.log({f"val/{k}": v for k, v in base.items()}, step=0)
+
+    while state["epoch"] < args.epochs and state["bad_epochs"] < args.stop_patience:
+        epoch, window, start = state["epoch"], [], time.time()
+        for batch in DataLoader(data, batch_size=args.batch_size, sampler=data.epoch_keys(epoch),
+                                collate_fn=pad_batch, num_workers=args.workers,
+                                generator=torch.Generator().manual_seed(0)):
+            to = lambda name: batch[name].to(device, non_blocking=True)
+            outputs = model(to("roll"), bpm_hint=to("bpm"), hint_valid=to("hint_valid"))
+            loss = masked_phase_loss(outputs, to("beat"), to("bar"), to("mask"), to("mask"))["total"]
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_value_(model.parameters(), args.clip)
+            lr = scheduled_lr(state["steps"], args.lr, args.warmup_steps, "cosine",
+                              args.epochs * steps_per_epoch, args.min_lr)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            optimizer.step()
+            state["steps"] += 1
+            window.append(loss.item())
+        # an epoch is short (about 14 steps), so a stop signal is handled at the epoch's end
+        metrics = mean_rows(score(model, val, device, ("played",)))
+        improved = metrics["bar_loss"] + metrics["beat_loss"] < state["best_val"]
+        if improved:
+            state["best_val"], state["bad_epochs"] = metrics["bar_loss"] + metrics["beat_loss"], 0
+            save_checkpoint(args.out / "best_model.pt", model, {
+                "training_data": f"lakh_r3b fine-tuned on JazzSAMBA train songs ({len(train)} takes)",
+                "init": str(args.init), "epoch": epoch, "validation": metrics, "music_benchmark": False})
+        else:
+            state["bad_epochs"] += 1
+        record = {"epoch": epoch, "train_loss": float(np.mean(window)), "lr": lr, "improved": improved,
+                  "seconds": round(time.time() - start, 1), **metrics}
+        state["history"].append(record)
+        state["epoch"] = epoch + 1
+        print(json.dumps(record), flush=True)
+        wandb.log({"train/loss": record["train_loss"], "lr": lr, "epoch": epoch + 1,
+                   **{f"val/{k}": v for k, v in metrics.items()}, "val/best_loss": state["best_val"]},
+                  step=state["steps"])
+        checkpoint("epoch_end")
+        if STOP["signal"]:
+            print(json.dumps({"stopped_by": STOP["signal"], "epoch": state["epoch"]}), flush=True)
+            wandb.finish()
+            return
+
+    # test: base vs fine-tuned, once
+    rows = []
+    for name, path in (("base", args.init), ("finetuned", args.out / "best_model.pt")):
+        net = load_checkpoint(path, "cpu")[0].to(device)
+        rows += [{"model": name, **r} for r in score(net, test, device, ("played", "withheld"))]
+    with open(args.out / "test_rows.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    lines = ["| model | hint | subset | takes | " + " | ".join(HEADLINE) + " |", "|" + "---|" * (len(HEADLINE) + 4)]
+    summary = {}
+    for name in ("base", "finetuned"):
+        for hint in ("played", "withheld"):
+            for subset, protocols in (("all", ("async", "sync")), ("click", ("async",)), ("live", ("sync",))):
+                sel = [r for r in rows if r["model"] == name and r["hint"] == hint and r["protocol"] in protocols]
+                m = mean_rows(sel)
+                summary[f"{name}/{hint}/{subset}"] = m
+                lines.append(f"| {name} | {hint} | {subset} | {len(sel)} | "
+                             + " | ".join(f"{m[k]:.3f}" for k in HEADLINE) + " |")
+    (args.out / "test_summary.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines), flush=True)
+    wandb.log({**{f"test/{k}/{m}": v for k, d in summary.items() for m, v in d.items()},
+               "test/rows": wandb.Table(columns=list(rows[0]), data=[list(r.values()) for r in rows])})
+    wandb.summary.update({f"test/{k}/{m}": v for k, d in summary.items() for m, v in d.items()})
+    checkpoint("finished")
+    wandb.finish()
+    (args.out / "DONE").touch()
+    print(json.dumps({"finished": True, "epochs": state["epoch"], "best_val": state["best_val"]}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
