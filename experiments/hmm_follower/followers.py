@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .cues.harmony import b5_harmony
 from .cues.melody import melody_v1, melody_v2
-from .cues.rhythm import network_downbeat
+from .cues.rhythm import network_downbeat, with_parts
 from .hmm import HMMConfig, Plugged
 from .scaling import FITTED, RULES, resolve
 
@@ -35,6 +35,8 @@ class Resources:
     melody_params: str = ""     # a folder of fitted note-HMM tables (melody v2); see note_hmm.NoteHMMEvidence
     lead_sheets: str = ""       # the lead-sheet melodies (melody v1 and v2); "" = MelodyConfig's default
     scaling_params: str = ""    # fit_scaling.py's file: each cue's mean and std (the "z" and "zraw" rules)
+    rhythm_parts: str = ""      # parts merged into the rhythm network's input besides the piano, e.g. "bass,drums"
+                                # (cues/rhythm.with_parts); "" = piano only, as every run before 12-03
 
     def model(self):
         if not self.checkpoint:
@@ -67,7 +69,9 @@ class Inputs:
 
 CUES = {  # name: factory(Inputs) -> cue
     "harmony": lambda x: b5_harmony(x.data, x.times),
-    "rhythm": lambda x: network_downbeat(x.resources.model(), x.take, x.data["beats_per_bar"]),
+    "rhythm": lambda x: network_downbeat(x.resources.model(),
+                                         with_parts(x.take, x.samba, x.data["performance_id"], x.resources.rhythm_parts),
+                                         x.data["beats_per_bar"]),
     "melody_v1": lambda x: melody_v1(x.data, x.samba, x.resources.lead_sheets or None),
     "melody_v2": lambda x: melody_v2(x.data, x.samba, x.resources.params(), x.resources.lead_sheets or None),
     "melody_v2max": lambda x: melody_v2(x.data, x.samba, x.resources.params(), x.resources.lead_sheets or None,

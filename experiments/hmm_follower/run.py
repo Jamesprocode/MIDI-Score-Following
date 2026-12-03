@@ -154,6 +154,9 @@ def main():
     parser.add_argument("--checkpoint", default="", help="the timing network (needed by the rhythm cue)")
     parser.add_argument("--melody-params", default="", help="fitted note-HMM tables, a folder (needed by melody v2)")
     parser.add_argument("--lead-sheets", default="", help="lead-sheet melodies (default: MelodyConfig's)")
+    parser.add_argument("--rhythm-parts", default="",
+                        help='parts merged into the rhythm network input besides the piano, e.g. "bass,drums" (for a '
+                             "network trained on them: yamaha_timing/finetune_samba.py --instruments); default piano only")
     parser.add_argument("--scaling-params", default="",
                         help="each cue's fitted mean and std, fit_scaling.py's file (needed by the z, zraw and zw rules)")
     parser.add_argument("--protocols", nargs="+", choices=("sync", "async"), default=["sync", "async"])
@@ -170,7 +173,8 @@ def main():
     if len(followers) != len(args.followers):
         raise SystemExit("two followers have the same label")
     resources = Resources(*(str(Path(p).resolve()) if p else "" for p in
-                            (args.checkpoint, args.melody_params, args.lead_sheets, args.scaling_params)))
+                            (args.checkpoint, args.melody_params, args.lead_sheets, args.scaling_params)),
+                          rhythm_parts=args.rhythm_parts)
     missing = [n for n in needs(followers.values()) if not getattr(resources, n)]
     if missing:
         raise SystemExit(f"these followers need --{', --'.join(m.replace('_', '-') for m in missing)}")

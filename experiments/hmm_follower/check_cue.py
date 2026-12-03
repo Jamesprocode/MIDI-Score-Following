@@ -166,6 +166,9 @@ def main():
     parser.add_argument("--checkpoint", default="", help="the timing network (rhythm)")
     parser.add_argument("--melody-params", default="", help="fitted note-HMM tables, a folder (melody v2)")
     parser.add_argument("--lead-sheets", default="", help="lead-sheet melodies (default: MelodyConfig's)")
+    parser.add_argument("--rhythm-parts", default="",
+                        help='parts merged into the rhythm network input besides the piano, e.g. "bass,drums" (for a '
+                             "network trained on them: yamaha_timing/finetune_samba.py --instruments); default piano only")
     parser.add_argument("--protocols", nargs="+", choices=("sync", "async"), default=["sync", "async"])
     parser.add_argument("--split", choices=("all", "train", "test"), default="all")
     parser.add_argument("--takes", nargs="*", default=[])
@@ -179,7 +182,7 @@ def main():
         print("\n\n".join(table(summary, g) for g in summary))
         return
     resources = Resources(*(str(Path(p).resolve()) if p else "" for p in
-                            (args.checkpoint, args.melody_params, args.lead_sheets)))
+                            (args.checkpoint, args.melody_params, args.lead_sheets)), rhythm_parts=args.rhythm_parts)
     need = NEEDS.get(args.cue)
     if need and not getattr(resources, need):
         raise SystemExit(f"the {args.cue} cue needs --{need.replace('_', '-')}")
