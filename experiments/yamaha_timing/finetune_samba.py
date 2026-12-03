@@ -12,7 +12,9 @@ numerator (exact on click takes; on live takes the bar lines are hand-placed eve
 annotated span are masked.
 
 Choices (ours):
-  - start from lakh_r3b's weights and train every layer; Adam, linear warm-up then cosine decay, gradients clipped
+  - start from lakh_r3b's weights and train every layer (--init scratch: a randomly initialised network instead, as
+    the no-pretraining control; the test still compares with --base, i.e. lakh_r3b, under the name "base", and the
+    trained network keeps the name "finetuned"); Adam, linear warm-up then cosine decay, gradients clipped
     at 0.5 by value (as lakh_r3b)
   - optional augmentation (--transpose, --edit; off by default, so samba_ft1 is unchanged): a random key shift per
     excerpt (the labels do not depend on pitch) and Lakh's note deletion / insertion (lakh._choose_notes)
@@ -49,10 +51,13 @@ from eval_real import phase_labels, run_take
 from train_lakh import pad_batch, save_state, scheduled_lr
 from yamaha_timing.lakh import IGNORE_INDEX, SynthesisConfig, crop_example, rasterize
 from yamaha_timing.real_data import samba_takes
+from yamaha_timing.config import TimingConfig
+from yamaha_timing.model import YamahaTimingTCN
 from yamaha_timing.training import load_checkpoint, masked_phase_loss, save_checkpoint
 
 STOP = {"signal": None}
 SETTINGS = ("epochs", "lr", "warmup_steps", "min_lr", "batch_size", "crop_seconds", "stretch", "transpose", "edit",
+            "channels", "head_hidden",
             "val_songs", "clip", "seed")
 HEADLINE = ("beat_f_measure", "beat_cmlt", "beat_amlt", "downbeat_f_measure", "downbeat_cmlt", "bar_acc",
             "bar_acc_within1", "beat_acc", "bar_loss", "beat_loss")
@@ -181,7 +186,13 @@ def split_takes(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--samba", type=Path, required=True)
-    parser.add_argument("--init", type=Path, required=True, help="lakh_r3b best_model.pt")
+    parser.add_argument("--init", required=True,
+                        help='lakh_r3b best_model.pt to fine-tune, or "scratch" for a randomly initialised network '
+                             "(same architecture unless --channels / --head-hidden say otherwise)")
+    parser.add_argument("--base", type=Path, default=None,
+                        help="the network the test compares against (default: --init; needed with --init scratch)")
+    parser.add_argument("--channels", type=int, default=512, help="--init scratch only (lakh_r3b: 512)")
+    parser.add_argument("--head-hidden", type=int, default=128, help="--init scratch only (lakh_r3b: 128)")
     parser.add_argument("--out", type=Path, default=Path(os.environ.get("RUN_DIR", "runs/samba_ft")))
     parser.add_argument("--epochs", type=int, default=150)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -211,7 +222,14 @@ def main():
     train, val, test = split_takes(args)
     if args.limit:
         train, val, test = train[:args.limit], val[:args.limit], test[:args.limit]
-    model, provenance = load_checkpoint(args.init, "cpu")
+    if args.init == "scratch":
+        if args.base is None:
+            raise SystemExit("--init scratch needs --base (the network the test compares against)")
+        torch.manual_seed(args.seed)
+        model, provenance = YamahaTimingTCN(TimingConfig(channels=args.channels, head_hidden=args.head_hidden)), {}
+    else:
+        model, provenance = load_checkpoint(Path(args.init), "cpu")
+        args.base = args.base or Path(args.init)
     model = model.to(device).train()
     timing = model.config
     data = TakeExamples(train, timing, args)
@@ -278,7 +296,9 @@ def main():
         if improved:
             state["best_val"], state["bad_epochs"] = metrics["bar_loss"] + metrics["beat_loss"], 0
             save_checkpoint(args.out / "best_model.pt", model, {
-                "training_data": f"lakh_r3b fine-tuned on JazzSAMBA train songs ({len(train)} takes)",
+                "training_data": (f"trained from scratch on JazzSAMBA train songs ({len(train)} takes)"
+                                  if args.init == "scratch" else
+                                  f"{args.init} fine-tuned on JazzSAMBA train songs ({len(train)} takes)"),
                 "init": str(args.init), "epoch": epoch, "validation": metrics, "music_benchmark": False})
         else:
             state["bad_epochs"] += 1
@@ -298,7 +318,7 @@ def main():
 
     # test: base vs fine-tuned, once
     rows = []
-    for name, path in (("base", args.init), ("finetuned", args.out / "best_model.pt")):
+    for name, path in (("base", args.base), ("finetuned", args.out / "best_model.pt")):
         net = load_checkpoint(path, "cpu")[0].to(device)
         rows += [{"model": name, **r} for r in score(net, test, device, ("played", "withheld"))]
     with open(args.out / "test_rows.csv", "w", newline="") as f:
