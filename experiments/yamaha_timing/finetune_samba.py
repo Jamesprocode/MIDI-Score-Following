@@ -16,6 +16,8 @@ Choices (ours):
     the no-pretraining control; the test still compares with --base, i.e. lakh_r3b, under the name "base", and the
     trained network keeps the name "finetuned"); Adam, linear warm-up then cosine decay, gradients clipped
     at 0.5 by value (as lakh_r3b)
+  - --instruments: the parts merged into the input roll (one 88-key roll, as lakh_r3b reads it); drums are never
+    transposed. The test compares base and trained network on the same parts
   - optional augmentation (--transpose, --edit; off by default, so samba_ft1 is unchanged): a random key shift per
     excerpt (the labels do not depend on pitch) and Lakh's note deletion / insertion (lakh._choose_notes)
   - training items: a random --crop-seconds excerpt of a take with the 6.4 s before it as unlabelled context (as
@@ -57,8 +59,9 @@ from yamaha_timing.training import load_checkpoint, masked_phase_loss, save_chec
 
 STOP = {"signal": None}
 SETTINGS = ("epochs", "lr", "warmup_steps", "min_lr", "batch_size", "crop_seconds", "stretch", "transpose", "edit",
-            "channels", "head_hidden",
+            "channels", "head_hidden", "instruments",
             "val_songs", "clip", "seed")
+DEFAULTS = {"channels": 512, "head_hidden": 128, "instruments": ["piano"]}  # settings older checkpoints lack
 HEADLINE = ("beat_f_measure", "beat_cmlt", "beat_amlt", "downbeat_f_measure", "downbeat_cmlt", "bar_acc",
             "bar_acc_within1", "beat_acc", "bar_loss", "beat_loss")
 
@@ -68,13 +71,15 @@ def played_bpm(take):
     return float(60 / np.median(np.diff(take.beats)))
 
 
-def edit_notes(onsets, offsets, pitches, rng, transpose, edit, low=21, high=108):
+def edit_notes(onsets, offsets, pitches, rng, transpose, edit, low=21, high=108, fixed=None):
     """Optional augmentation (off when both are 0, drawing nothing from ``rng``): shift every note by one random
     number of semitones in [-transpose, transpose - 1] (12 keys for transpose 6; notes pushed off the 88 keys are
     dropped), and, as Lakh training (lakh._choose_notes), delete each note with probability U(0, edit) and add
-    Binomial(n, U(0, edit)) notes at random times, with a random existing note's length and a random pitch in range."""
+    Binomial(n, U(0, edit)) notes at random times, with a random existing note's length and a random pitch in range.
+    ``fixed``: notes never shifted (drums: a General MIDI drum note names a kit piece, not a pitch)."""
     if transpose:
-        pitches = pitches + int(rng.integers(-transpose, transpose))
+        shift = int(rng.integers(-transpose, transpose))
+        pitches = pitches + (shift if fixed is None else np.where(fixed, 0, shift))
         keep = (pitches >= low) & (pitches <= high)
         onsets, offsets, pitches = onsets[keep], offsets[keep], pitches[keep]
     if edit and len(onsets):
@@ -98,7 +103,7 @@ def render(take, rng, timing, stretch, max_note, transpose=0, edit=0):
     """One training example of a real take, in the format of lakh.render_example (with the silent lead-in)."""
     s = rng.uniform(1 - stretch, 1 + stretch)
     onsets, offsets, pitches = edit_notes(take.onsets, np.minimum(take.offsets, take.onsets + max_note),
-                                          take.pitches, rng, transpose, edit)
+                                          take.pitches, rng, transpose, edit, fixed=getattr(take, "drums", None))
     onsets, offsets = onsets * s, offsets * s
     beats, downbeats, span_end = take.beats * s, take.downbeats * s, take.span[1] * s
     rate = timing.frame_rate
@@ -171,8 +176,28 @@ def mean_rows(rows, keys=HEADLINE):
     return {k: float(np.nanmean([r[k] for r in rows])) for k in keys}
 
 
+def load_takes(root, instruments):
+    """samba_takes with the parts in ``instruments`` merged into one note list (real_data: piano recorded; bass and
+    horns transcribed, CREPE parts when SAMBA_CLEANED_MIDI is set; drums recorded on click takes, transcribed on live
+    takes; all on the annotation clock). Drums are loaded on their own so each take keeps a boolean ``drums`` mask
+    over its notes (not transposed)."""
+    pitched = tuple(i for i in instruments if i != "drums") or ("piano",)
+    takes = [t for t in samba_takes(root, instruments=pitched) if "excluded" not in t.info]
+    if "drums" in instruments:
+        drums = {(t.info["protocol"], t.name): t for t in samba_takes(root, instruments=("drums",))}
+        for t in takes:
+            d = drums[(t.info["protocol"], t.name)]
+            notes = np.concatenate([np.column_stack([t.onsets, t.offsets, t.pitches, np.zeros(len(t.onsets))]),
+                                    np.column_stack([d.onsets, d.offsets, d.pitches, np.ones(len(d.onsets))])])
+            notes = notes[np.argsort(notes[:, 0], kind="stable")]
+            t.onsets, t.offsets, t.pitches = notes[:, 0], notes[:, 1], notes[:, 2].astype(np.int64)
+            t.drums = notes[:, 3] > 0
+            t.info["instruments"] += "+" + d.info["instruments"]
+    return takes
+
+
 def split_takes(args):
-    takes = [t for t in samba_takes(args.samba) if "excluded" not in t.info]
+    takes = load_takes(args.samba, getattr(args, "instruments", ("piano",)))
     train = [t for t in takes if t.info["split"] == "train"]
     test = [t for t in takes if t.info["split"] in ("val", "test")]
     songs = sorted({(t.info["protocol"], t.info["song"]) for t in train})
@@ -205,6 +230,9 @@ def main():
                         help="random shift in [-N, N-1] semitones per excerpt (6 = all 12 keys); 0 = off")
     parser.add_argument("--edit", type=float, default=0,
                         help="Lakh-style note deletion and insertion, each up to this share (0.1 as Lakh); 0 = off")
+    parser.add_argument("--instruments", nargs="+", default=["piano"], choices=("piano", "bass", "horns", "drums"),
+                        help="parts merged into the network's input roll (training and test; default piano, the "
+                             "follower's rhythm input so far). Set SAMBA_CLEANED_MIDI for the CREPE bass and horns")
     parser.add_argument("--val-songs", type=int, default=6)
     parser.add_argument("--stop-patience", type=int, default=30)
     parser.add_argument("--clip", type=float, default=0.5)
@@ -240,8 +268,8 @@ def main():
     latest = args.out / "ckpt_latest.pt"
     if latest.exists():
         saved = torch.load(latest, map_location="cpu", weights_only=True)
-        changed = {k: (saved["args"].get(k, 0), getattr(args, k)) for k in SETTINGS
-                   if saved["args"].get(k, 0) != getattr(args, k)}
+        changed = {k: (saved["args"].get(k, DEFAULTS.get(k, 0)), getattr(args, k)) for k in SETTINGS
+                   if saved["args"].get(k, DEFAULTS.get(k, 0)) != getattr(args, k)}
         if changed:
             raise SystemExit(f"{latest} was trained with other settings (saved, now): {changed}; use a new --out")
         model.load_state_dict(saved["model"])
@@ -251,7 +279,12 @@ def main():
             torch.cuda.set_rng_state_all(saved["cuda_rng"])
         state = {k: saved[k] for k in state}
         print(json.dumps({"resumed": str(latest), "epoch": state["epoch"]}), flush=True)
-    sets = {"train_takes": len(train), "inner_val_takes": len(val), "test_takes": len(test),
+    from yamaha_timing import real_data
+    parts = {}
+    for t in train + val + test:
+        parts[t.info["instruments"]] = parts.get(t.info["instruments"], 0) + 1
+    sets = {"instruments": args.instruments, "cleaned_midi": real_data.CLEANED_MIDI or "", "parts_found": parts,
+            "train_takes": len(train), "inner_val_takes": len(val), "test_takes": len(test),
             "inner_val": sorted({t.info["protocol"] + "/" + t.info["song"] for t in val}),
             "test_songs": sorted({t.info["protocol"] + "/" + t.info["song"] for t in test})}
     print(json.dumps({"device": str(device), **sets, "init_epoch": provenance.get("epoch")}), flush=True)
