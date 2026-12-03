@@ -3,6 +3,10 @@ teacher's menu (125 weight settings) scored at every update against the true pla
 
 The teacher looks at the true place, so this run is for the training songs: any other split needs --allow-test.
 
+--scaling: how every cue's log-likelihood becomes evidence (scaling.py): "max" (as B5+v2, the default) or "z" (each
+cue divided by its training std, from --scaling-params: the z-normalized followers of 12-03, needed for a rhythm
+network whose scores have another spread). The menu's weights are in the units of the scaling.
+
 Variants (VARIANTS; all use scaling "max", as B5+v2):
   oracle        the best setting of each update is applied; target = within half a beat of the true place
   oracle_bar    the same, target = the true bar
@@ -51,6 +55,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import platform
@@ -60,10 +65,18 @@ import numpy as np
 from . import takes as T
 from .followers import Inputs, Resources, Spec, build
 from .run import check_record, commit, init_worker, shard
+from .scaling import resolve
 from .sections import COARSE_KINDS, labels as section_labels
 from .teacher import B5V2, CUE_ORDER, HALF_BEAT, MARGIN, REFERENCE, Menu, Truth, follow_teacher
 
-ALL_CUES = Spec({c: 1. for c in CUE_ORDER})  # every cue built; the weights come from the teacher at each update
+SCALINGS = ("max", "z")
+
+
+def all_cues(scaling="max"):
+    """Every cue built, with one scaling rule for all; the weights come from the teacher at each update."""
+    return Spec({c: 1. for c in CUE_ORDER}, scaling={} if scaling == "max" else {c: scaling for c in CUE_ORDER})
+
+
 UPDATES_PER_SECOND = int(round(1 / T.STEP))
 VARIANTS = {
     "oracle": {"drive": "oracle", "target": "place"},
@@ -81,13 +94,13 @@ PER_UPDATE = ("applied", "best", "alt_best", "spoke", "slope", "agree", "prior",
               "confidence", "tempo")
 
 
-def run_one(data, take, label, samba, resources):
+def run_one(data, take, label, samba, resources, scaling="max"):
     """One teacher variant on one take."""
     variant = VARIANTS[label]
     sample = T.check_frames(data)
     check_times = data["times"][sample]
     times = T.update_times(data)
-    cues, config, info = build(ALL_CUES, Inputs(data, take, times, Path(samba), resources))
+    cues, config, info = build(all_cues(scaling), Inputs(data, take, times, Path(samba), resources))
     end = data["chord_ends_beats"][-1]
     truth = Truth(data["times"], data["truth_position_beats"], data["bar_starts_beats"], end)
     out = follow_teacher(times, cues, end, data["bar_starts_beats"], T.played_bpm(data),
@@ -134,6 +147,8 @@ def main():
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--melody-params", required=True)
     parser.add_argument("--lead-sheets", default="")
+    parser.add_argument("--scaling", choices=SCALINGS, default="max")
+    parser.add_argument("--scaling-params", default="", help="fit_scaling.py's file (needed by --scaling z)")
     parser.add_argument("--protocols", nargs="+", choices=("sync", "async"), default=["sync", "async"])
     parser.add_argument("--split", choices=("all", "train", "test"), default="train")
     parser.add_argument("--allow-test", action="store_true",
@@ -148,13 +163,21 @@ def main():
         raise SystemExit("a variant is named twice")
     if args.split != "train" and not args.allow_test:
         raise SystemExit("the teacher looks at the true place: --split train, or say --allow-test")
+    if (args.scaling != "max") != bool(args.scaling_params):
+        raise SystemExit("--scaling z needs --scaling-params, and --scaling max takes none")
     resources = Resources(*(str(Path(p).resolve()) if p else "" for p in
-                            (args.checkpoint, args.melody_params, args.lead_sheets, "")))
+                            (args.checkpoint, args.melody_params, args.lead_sheets, args.scaling_params)))
+    spec = all_cues(args.scaling)
+    for cue in CUE_ORDER:        # a bad scaling file is refused before any work
+        if args.scaling != "max":
+            resolve(args.scaling, cue, resources.scaling_params)
     horns = T.use_horns(args.horns)
     import torch  # noqa: F401
     menu = Menu()
     record = {"mode": "whole", "runner": "run_teacher",
-              "followers": {v: {**ALL_CUES.record(), "teacher": VARIANTS[v]} for v in labels},
+              "followers": {v: {**spec.record(), "teacher": VARIANTS[v]} for v in labels},
+              "scaling": {"rule": args.scaling, "params_sha256": hashlib.sha256(
+                  Path(resources.scaling_params).read_bytes()).hexdigest() if args.scaling_params else ""},
               "teacher": {"menu": menu.record(), "reference": list(REFERENCE), "half_beat": HALF_BEAT,
                           "margin": MARGIN, "scores_for": [v for v in labels if v in SCORES_FOR]},
               "horns": horns, "resources": asdict(resources), "split": args.split,
@@ -178,7 +201,7 @@ def main():
     by_id = {d["performance_id"]: d for d, _ in takes}
     pending = {}
     with ProcessPoolExecutor(args.workers, initializer=init_worker, initargs=(resources, True)) as pool:
-        jobs = [pool.submit(run_one, data, take, label, args.samba, resources) for data, take in takes
+        jobs = [pool.submit(run_one, data, take, label, args.samba, resources, args.scaling) for data, take in takes
                 for label in labels]
         for count, job in enumerate(as_completed(jobs), 1):
             r = job.result()

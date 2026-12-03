@@ -71,6 +71,11 @@ QUANTILES = (.25, .5, .75)
 FOLDS = 5
 
 
+def named(path):
+    """A file by its last two path parts ("lakh_r3b/best_model.pt"): the same on the Mac and in every ICE run folder."""
+    return "/".join(Path(path).parts[-2:]) if path else ""
+
+
 def state_bits(n_cues=len(CUE_ORDER)):
     """(states x cues): 1 where the state says "up" for the cue. State s counts with the last cue fastest."""
     return np.array([[(s >> (n_cues - 1 - c)) & 1 for c in range(n_cues)] for s in range(2 ** n_cues)])
@@ -391,8 +396,10 @@ def fit(run, variant="fixed_best"):
     if not records or any(r.get("split") != "train" or r.get("takes") for r in records):
         raise SystemExit(f"{run}: every shard record must be a whole training-split run")
     record = records[0]
-    if len({r.get("commit") for r in records}) != 1:
-        raise SystemExit(f"{run}: the shards were run from different commits")
+    same = {json.dumps([r.get("scaling"), named(r["resources"]["checkpoint"]), r["followers"].get(variant)],
+                       sort_keys=True) for r in records}
+    if len(same) != 1:
+        raise SystemExit(f"{run}: the shards were not run with the same follower and teacher")
     from .run import commit
     params = fit_takes(takes)
     states = np.concatenate([t["state"] for t in takes])
@@ -402,7 +409,11 @@ def fit(run, variant="fixed_best"):
         "what": "the weight student (student.py): an HMM over the direction of the teacher's label per cue, fitted by "
                 "counting on the teacher's frames",
         "source": {"run": str(run), "variant": variant, "teacher_commit": record.get("commit"),
-                   "fitted_with": commit(), "takes": len(takes),
+                   "fitted_with": commit(),
+                   # the follower the labels were made with: a student is only for that one (run_student.py checks)
+                   "follower": {"scaling": record.get("scaling") or {"rule": "max", "params_sha256": ""},
+                                "checkpoint": named(record["resources"]["checkpoint"])},
+                   "takes": len(takes),
                    "songs": len(set(songs)), "updates": int(len(states)), "updates_counted": int(decided.sum()),
                    "takes_sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest()},
         "states": [state_name(s) for s in range(n_states)],

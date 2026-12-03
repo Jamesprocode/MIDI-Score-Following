@@ -10,6 +10,9 @@ Students (STUDENTS; all use scaling "max", as B5+v2; the weights move around the
   naive                        inputs "agree", with memory, not centred, step 1: the teacher's labels copied as they are
 A student can also be written out: LABEL=inputs,memory,step,centred  (e.g. "mine=agree,1,1.5,1").
 
+--scaling and --scaling-params as run_teacher.py's. They, and the rhythm network (--checkpoint), must be the ones of
+the teacher run the student was fitted on: the fit records them, and a run with others is refused.
+
 Frames: run.py's layout (metrics.py reads them), plus per student and check: ``weights_used`` (x 3, the weights at
 the update of the check), ``up`` (x 3, the student's chance that each cue's label is "up") and ``state`` (its
 likeliest state), and ``cues`` (the cue names).
@@ -43,11 +46,11 @@ from . import takes as T
 from .followers import Inputs, Resources, Spec, build
 from .gate import bar_form
 from .run import check_record, commit, init_worker, shard
-from .student import INPUTS, Student, follow_student
+from .run_teacher import SCALINGS, all_cues
+from .scaling import resolve
+from .student import INPUTS, Student, follow_student, named
 from .teacher import CUE_ORDER
 from .weight_grid import LiveSection
-
-ALL_CUES = Spec({c: 1. for c in CUE_ORDER})  # every cue built; the weights come from the student at each update
 
 
 def how(inputs, memory, step, centred):
@@ -81,13 +84,13 @@ def parse_student(text):
 def other_run(old, new):
     """The result-changing fields in which two shard records of one --out differ ([]: the same run). File paths are
     compared by their last two parts: on ICE every shard runs from its own copy of the code, so the folders differ."""
-    def named(record):
-        return {key: "/".join(Path(value).parts[-2:]) if value else "" for key, value in record["resources"].items()}
-    differ = [key for key in ("mode", "followers", "split", "protocols", "takes", "shards")
+    def names(record):
+        return {key: named(value) for key, value in record["resources"].items()}
+    differ = [key for key in ("mode", "followers", "split", "protocols", "takes", "shards", "scaling")
               if old.get(key) != new.get(key)]
     if Path(str(old.get("horns"))).name != Path(str(new.get("horns"))).name:
         differ.append("horns")
-    if named(old) != named(new):
+    if names(old) != names(new):
         differ.append("resources")
     return differ
 
@@ -97,12 +100,12 @@ def read_params(path):
     return json.loads(Path(path).read_text())
 
 
-def run_one(data, take, label, student_how, samba, resources, params_file):
+def run_one(data, take, label, student_how, samba, resources, params_file, scaling="max"):
     """One student on one take."""
     sample = T.check_frames(data)
     check_times = data["times"][sample]
     times = T.update_times(data)
-    cues, config, info = build(ALL_CUES, Inputs(data, take, times, Path(samba), resources))
+    cues, config, info = build(all_cues(scaling), Inputs(data, take, times, Path(samba), resources))
     kinds, bars = bar_form(samba, data)
     out = follow_student(times, cues, data["chord_ends_beats"][-1], data["bar_starts_beats"], T.played_bpm(data),
                          start_time=data["start_time"], config=config, section_at=LiveSection(kinds, bars),
@@ -142,6 +145,8 @@ def main():
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--melody-params", required=True)
     parser.add_argument("--lead-sheets", default="")
+    parser.add_argument("--scaling", choices=SCALINGS, default="max")
+    parser.add_argument("--scaling-params", default="", help="fit_scaling.py's file (needed by --scaling z)")
     parser.add_argument("--protocols", nargs="+", choices=("sync", "async"), default=["sync", "async"])
     parser.add_argument("--split", choices=("all", "train", "test"), required=True)
     parser.add_argument("--takes", nargs="*", default=[])
@@ -162,15 +167,29 @@ def main():
     params = read_params(params_file)
     for label, student_how in students.items():      # a bad file or student is refused before any work
         Student(params, **student_how)
+    if (args.scaling != "max") != bool(args.scaling_params):
+        raise SystemExit("--scaling z needs --scaling-params, and --scaling max takes none")
     resources = Resources(*(str(Path(p).resolve()) if p else "" for p in
-                            (args.checkpoint, args.melody_params, args.lead_sheets, "")))
+                            (args.checkpoint, args.melody_params, args.lead_sheets, args.scaling_params)))
+    spec = all_cues(args.scaling)
+    for cue in CUE_ORDER:        # a bad scaling file is refused before any work
+        if args.scaling != "max":
+            resolve(args.scaling, cue, resources.scaling_params)
+    scaling = {"rule": args.scaling, "params_sha256": hashlib.sha256(
+        Path(resources.scaling_params).read_bytes()).hexdigest() if args.scaling_params else ""}
+    fitted_on = (params.get("source") or {}).get("follower") or {"scaling": {"rule": "max", "params_sha256": ""},
+                                                                "checkpoint": "lakh_r3b/best_model.pt"}
+    mine = {"scaling": scaling, "checkpoint": named(resources.checkpoint)}
+    if mine != fitted_on:
+        raise SystemExit(f"the student was fitted on a follower with {fitted_on}; this run has {mine}")
     horns = T.use_horns(args.horns)
     import torch  # noqa: F401
     labels = list(students)
     fitted = {"sha256": hashlib.sha256(Path(params_file).read_bytes()).hexdigest(), "source": params.get("source")}
     record = {"mode": "whole", "runner": "run_student",
-              "followers": {v: {**ALL_CUES.record(), "student": students[v], "student_params": fitted}
+              "followers": {v: {**spec.record(), "student": students[v], "student_params": fitted}
                             for v in labels},
+              "scaling": scaling,
               "student_params_file": params_file, "shards": n, "horns": horns, "resources": asdict(resources),
               "split": args.split, "protocols": sorted(args.protocols), "takes": sorted(args.takes),
               "samba": str(args.samba.resolve()), **commit(), "started": datetime.now(timezone.utc).isoformat(),
@@ -195,8 +214,8 @@ def main():
     by_id = {d["performance_id"]: d for d, _ in takes}
     pending = {}
     with ProcessPoolExecutor(args.workers, initializer=init_worker, initargs=(resources, True)) as pool:
-        jobs = [pool.submit(run_one, data, take, label, students[label], args.samba, resources, params_file)
-                for data, take in takes for label in labels]
+        jobs = [pool.submit(run_one, data, take, label, students[label], args.samba, resources, params_file,
+                            args.scaling) for data, take in takes for label in labels]
         for count, job in enumerate(as_completed(jobs), 1):
             r = job.result()
             parts = pending.setdefault(r["performance_id"], {})
