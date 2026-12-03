@@ -70,6 +70,8 @@ def parse_student(text):
         return text, STUDENTS[text]
     label, eq, body = text.partition("=")
     parts = body.split(",")
+    if label in STUDENTS:
+        raise ValueError(f"{label!r} is the name of a built-in student; pick another label")
     if not eq or not label or len(parts) != 4 or parts[0] not in INPUTS:
         raise ValueError(f"unknown student {text!r}: name one of {sorted(STUDENTS)} or write "
                          f"LABEL=inputs,memory,step,centred with inputs in {INPUTS}")
@@ -155,7 +157,7 @@ def main():
     record = {"mode": "whole", "runner": "run_student",
               "followers": {v: {**ALL_CUES.record(), "student": students[v], "student_params": fitted}
                             for v in labels},
-              "student_params_file": params_file, "horns": horns, "resources": asdict(resources),
+              "student_params_file": params_file, "shards": n, "horns": horns, "resources": asdict(resources),
               "split": args.split, "protocols": sorted(args.protocols), "takes": sorted(args.takes),
               "samba": str(args.samba.resolve()), **commit(), "started": datetime.now(timezone.utc).isoformat(),
               "host": platform.node(), "python": platform.python_version(), "numpy": np.__version__,
@@ -163,6 +165,12 @@ def main():
     record = json.loads(json.dumps(record))   # as a record read back from disk (resuming)
     frames = args.out / "frames"
     frames.mkdir(parents=True, exist_ok=True)
+    for other in sorted(args.out.glob("run_s*.json")):     # every shard of one folder must be the same run
+        old = json.loads(other.read_text())
+        differ = [key for key in ("mode", "followers", "horns", "resources", "split", "protocols", "takes", "shards")
+                  if old.get(key) != record.get(key)]
+        if differ:
+            raise SystemExit(f"{other} describes another run (differs in {differ}); use a new --out")
     check_record(args.out / f"run_s{k}.json", record)
 
     takes = shard(T.load(args.samba, args.protocols, args.split, args.takes), k, n, "whole")

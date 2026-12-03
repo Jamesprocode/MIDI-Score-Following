@@ -60,6 +60,9 @@ class Pieces(unittest.TestCase):
         np.testing.assert_array_equal(observe(np.array([2, 0]), spoke, agree, EDGES, "opinion"),
                                       [[2, 1, 1, 0], [0, 0, 1, 1]])
         np.testing.assert_array_equal(observe(2, spoke[0], agree[0], EDGES, "agree"), [2, 2, 2, 0])   # one update
+        odd = observe(np.array([0]), np.array([[True, True, True]]), np.array([[np.nan, -np.inf, 0.]]), EDGES,
+                      "agree")
+        np.testing.assert_array_equal(odd, [[0, 1, 1, 3]])     # not a number or -inf on a speaking cue: lowest bin
         self.assertEqual(sizes(EDGES, "agree"), [4, 5, 3, 4])
         self.assertEqual(sizes(EDGES, "opinion"), [4, 2, 2, 2])
 
@@ -122,9 +125,11 @@ class Fitting(unittest.TestCase):
                     np.testing.assert_allclose(run[t], belief, rtol=1e-12)
                 np.testing.assert_allclose(run.sum(axis=1), 1.)
                 base = params["models"][inputs]["base_rate"]["memory" if memory else "no_memory"]
-                np.testing.assert_allclose(base, np.mean([student.run(student.see(t["section"], t["spoke"],
-                                                                                  t["agree"])) @ student.bits
-                                                          for t in takes], axis=(0, 1)), rtol=1e-9)
+                ups = [student.run(student.see(t["section"], t["spoke"], t["agree"])) @ student.bits for t in takes]
+                for c in range(3):      # the cue's mean chance of "up" where it has an opinion, not over every update
+                    said = np.concatenate([u[t["spoke"][:, c], c] for u, t in zip(ups, takes)])
+                    self.assertAlmostEqual(base[c], said.mean(), places=9)
+                    self.assertGreater(abs(base[c] - np.concatenate([u[:, c] for u in ups]).mean()), .003)
         # the inputs carry the state, and memory helps: the filtered guess beats the memoryless one
         scores = held_out(takes, [f"song{k // 2}" for k in range(len(takes))])
         for c in range(3):

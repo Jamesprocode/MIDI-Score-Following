@@ -22,7 +22,8 @@ The model (trained by counting, as the melody note HMM):
 
 From guess to weights (ours): the filter gives, per cue, the chance p that the label is "up". The weight moves from
 the best fixed set (1, 0.5, 0.5) by doublings:
-    centred    log2(weight / fixed) = 2 x step x (p - base)     base = the cue's mean p over the training songs
+    centred    log2(weight / fixed) = 2 x step x (p - base)     base = the cue's mean p over the training songs,
+                                                                 over the updates where it has an opinion
     naive      log2(weight / fixed) = step x (2 p - 1)
 "Centred" leaves the weights at the fixed set when the student knows nothing new (p at its usual value), so the total
 amount of evidence stays, on average, where the 11-30 grid found it best. "Naive" copies the teacher: its labels say
@@ -42,7 +43,10 @@ Labelled choices (all ours):
     it is the chart's form at the follower's own previous place. The two differ at 0.7% of the checks for a fixed
     follower (RESULTS_weight_grid_2026-11-30.md);
   - naive Bayes treats the inputs as independent given the state, which they are not; its chances are surer than
-    they should be. ``step`` is tuned with that in place.
+    they should be. ``step`` is tuned with that in place;
+  - ``base`` is taken only where the cue has an opinion, because a weight does nothing while its cue is silent
+    (12-03 code review: taken over every update, melody's base was 0.48 while its p is 0.82 when it speaks, so every
+    "centred" student ran with more melody than the fixed set).
 
   cd experiments && yamaha_timing/.venv/bin/python -m hmm_follower.student TEACHER_RUN \\
       --out hmm_follower/params/student_hmm_train.json
@@ -90,7 +94,8 @@ def observe(section, spoke, agree, edges, inputs):
         if inputs == "opinion":
             cues.append(said.astype(int))
         else:
-            value = np.nan_to_num(np.asarray(agree, dtype=float)[..., c], nan=0.)
+            value = np.asarray(agree, dtype=float)[..., c]
+            value = np.where(np.isfinite(value), value, -np.inf)     # not a number: the lowest bin (never in the data)
             cues.append(np.where(said, 1 + np.searchsorted(np.asarray(edges[c], dtype=float), value, side="right"), 0))
     return np.stack([section.astype(int), *cues], axis=-1)
 
@@ -195,7 +200,8 @@ class StudentFollower(Follower):
                 evidence.append(None if log_l is None else scaling_function(plug.scaling)(log_l) * elapsed)
             m = self.posterior.sum(axis=0)       # the belief over places, moved to now, before this update's evidence
             spoke = np.array([e is not None for e in evidence])
-            agree = np.array([np.nan if e is None else (m @ e) / m.sum() / elapsed for e in evidence])
+            agree = np.array([np.nan if e is None else (m @ np.where(m > 0, e, 0.)) / m.sum() / elapsed
+                              for e in evidence]).astype(np.float32)        # float32, as the teacher's frames keep it
             section = COARSE_KINDS.index(self.section_at(self.place))
             self.belief = self.student.filter(self.belief, self.student.see(section, spoke, agree))
             weights = self.student.weights(self.belief)
@@ -304,12 +310,15 @@ def params_of(initial, transition, edges, models, levels=LEVELS, reference=REFER
 
 def fit_takes(takes, base_rates=True):
     """The fitted tables from a list of take_labels: one transition table, and per choice of inputs the emission
-    tables and (``base_rates``) each cue's mean chance of "up" over these takes, with and without memory."""
+    tables and (``base_rates``) each cue's mean chance of "up" over these takes where the cue has an opinion, with
+    and without memory."""
     n_cues = takes[0]["bits"].shape[1]
     n_states = 2 ** n_cues
     edges = []
     for c in range(n_cues):
         said = np.concatenate([t["agree"][t["spoke"][:, c], c] for t in takes])
+        if not np.isfinite(said).all():
+            raise ValueError(f"cue {c}: agree is not a number at {int((~np.isfinite(said)).sum())} updates where it spoke")
         edges.append(np.unique(np.quantile(said, QUANTILES)) if len(said) else np.zeros(0))
     models, initial, transition = {}, None, None
     for inputs in INPUTS:
@@ -320,11 +329,12 @@ def fit_takes(takes, base_rates=True):
     for inputs in INPUTS if base_rates else ():
         for memory in (True, False):
             student = Student(params, inputs, memory)
-            total, n = np.zeros(n_cues), 0
-            for take in takes:
+            total, n = np.zeros(n_cues), np.zeros(n_cues)
+            for take in takes:               # each cue's mean chance of "up", over the updates where it has an opinion
                 up = student.run(student.see(take["section"], take["spoke"], take["agree"])) @ student.bits
-                total, n = total + up.sum(axis=0), n + len(up)
-            params["models"][inputs]["base_rate"]["memory" if memory else "no_memory"] = (total / n).tolist()
+                total, n = total + (up * take["spoke"]).sum(axis=0), n + take["spoke"].sum(axis=0)
+            params["models"][inputs]["base_rate"]["memory" if memory else "no_memory"] = (
+                total / np.maximum(n, 1)).tolist()
     return params
 
 
@@ -377,10 +387,13 @@ def fit(run, variant="fixed_best"):
         ids.append(f.stem.replace("__", "/"))
     if not takes:
         raise SystemExit(f"no frames in {run}")
-    records = sorted(Path(run).glob("run_s*.json"))
-    record = json.loads(records[0].read_text()) if records else {}
-    if record and record.get("split") != "train":
-        raise SystemExit(f"{run} is not a training-split run (split {record.get('split')!r})")
+    records = [json.loads(r.read_text()) for r in sorted(Path(run).glob("run_s*.json"))]
+    if not records or any(r.get("split") != "train" or r.get("takes") for r in records):
+        raise SystemExit(f"{run}: every shard record must be a whole training-split run")
+    record = records[0]
+    if len({r.get("commit") for r in records}) != 1:
+        raise SystemExit(f"{run}: the shards were run from different commits")
+    from .run import commit
     params = fit_takes(takes)
     states = np.concatenate([t["state"] for t in takes])
     decided = states >= 0
@@ -388,7 +401,8 @@ def fit(run, variant="fixed_best"):
     params.update({
         "what": "the weight student (student.py): an HMM over the direction of the teacher's label per cue, fitted by "
                 "counting on the teacher's frames",
-        "source": {"run": str(run), "variant": variant, "commit": record.get("commit"), "takes": len(takes),
+        "source": {"run": str(run), "variant": variant, "teacher_commit": record.get("commit"),
+                   "fitted_with": commit(), "takes": len(takes),
                    "songs": len(set(songs)), "updates": int(len(states)), "updates_counted": int(decided.sum()),
                    "takes_sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest()},
         "states": [state_name(s) for s in range(n_states)],
