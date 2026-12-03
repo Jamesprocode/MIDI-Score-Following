@@ -14,6 +14,8 @@ annotated span are masked.
 Choices (ours):
   - start from lakh_r3b's weights and train every layer; Adam, linear warm-up then cosine decay, gradients clipped
     at 0.5 by value (as lakh_r3b)
+  - optional augmentation (--transpose, --edit; off by default, so samba_ft1 is unchanged): a random key shift per
+    excerpt (the labels do not depend on pitch) and Lakh's note deletion / insertion (lakh._choose_notes)
   - training items: a random --crop-seconds excerpt of a take with the 6.4 s before it as unlabelled context (as
     lakh_r3b), time-stretched by a random factor in [1 - stretch, 1 + stretch] (the notes, labels and BPM condition
     move together); BPM condition given with probability 0.5 (as Lakh training), at the local annotated tempo
@@ -50,8 +52,8 @@ from yamaha_timing.real_data import samba_takes
 from yamaha_timing.training import load_checkpoint, masked_phase_loss, save_checkpoint
 
 STOP = {"signal": None}
-SETTINGS = ("epochs", "lr", "warmup_steps", "min_lr", "batch_size", "crop_seconds", "stretch", "val_songs",
-            "clip", "seed")
+SETTINGS = ("epochs", "lr", "warmup_steps", "min_lr", "batch_size", "crop_seconds", "stretch", "transpose", "edit",
+            "val_songs", "clip", "seed")
 HEADLINE = ("beat_f_measure", "beat_cmlt", "beat_amlt", "downbeat_f_measure", "downbeat_cmlt", "bar_acc",
             "bar_acc_within1", "beat_acc", "bar_loss", "beat_loss")
 
@@ -61,14 +63,42 @@ def played_bpm(take):
     return float(60 / np.median(np.diff(take.beats)))
 
 
-def render(take, rng, timing, stretch, max_note):
+def edit_notes(onsets, offsets, pitches, rng, transpose, edit, low=21, high=108):
+    """Optional augmentation (off when both are 0, drawing nothing from ``rng``): shift every note by one random
+    number of semitones in [-transpose, transpose - 1] (12 keys for transpose 6; notes pushed off the 88 keys are
+    dropped), and, as Lakh training (lakh._choose_notes), delete each note with probability U(0, edit) and add
+    Binomial(n, U(0, edit)) notes at random times, with a random existing note's length and a random pitch in range."""
+    if transpose:
+        pitches = pitches + int(rng.integers(-transpose, transpose))
+        keep = (pitches >= low) & (pitches <= high)
+        onsets, offsets, pitches = onsets[keep], offsets[keep], pitches[keep]
+    if edit and len(onsets):
+        keep = rng.random(len(onsets)) >= rng.uniform(0, edit)
+        if not keep.any():
+            keep[rng.integers(len(keep))] = True
+        onsets, offsets, pitches = onsets[keep], offsets[keep], pitches[keep]
+        added = rng.binomial(len(onsets), rng.uniform(0, edit))
+        if added:
+            donor = rng.integers(len(onsets), size=added)
+            start = rng.uniform(onsets.min(), onsets.max(), size=added)
+            onsets = np.concatenate((onsets, start))
+            offsets = np.concatenate((offsets, start + (offsets[donor] - onsets[donor])))
+            pitches = np.concatenate((pitches, rng.integers(pitches.min(), pitches.max() + 1, size=added)))
+        order = np.argsort(onsets, kind="stable")
+        onsets, offsets, pitches = onsets[order], offsets[order], pitches[order]
+    return onsets, offsets, pitches
+
+
+def render(take, rng, timing, stretch, max_note, transpose=0, edit=0):
     """One training example of a real take, in the format of lakh.render_example (with the silent lead-in)."""
     s = rng.uniform(1 - stretch, 1 + stretch)
-    onsets, offsets = take.onsets * s, np.minimum(take.offsets, take.onsets + max_note) * s
+    onsets, offsets, pitches = edit_notes(take.onsets, np.minimum(take.offsets, take.onsets + max_note),
+                                          take.pitches, rng, transpose, edit)
+    onsets, offsets = onsets * s, offsets * s
     beats, downbeats, span_end = take.beats * s, take.downbeats * s, take.span[1] * s
     rate = timing.frame_rate
     frames = int(math.ceil(max(span_end, offsets.max()) * rate)) + 1
-    roll = rasterize(onsets, offsets, take.pitches, frames, rate, timing.midi_low, timing.input_pitches)
+    roll = rasterize(onsets, offsets, pitches, frames, rate, timing.midi_low, timing.input_pitches)
     times = np.arange(frames) / rate
     beat = phase_labels(times, beats, timing.beat_bins, end=span_end)
     bar = phase_labels(times, downbeats, timing.bar_bins, end=span_end)
@@ -100,10 +130,12 @@ class TakeExamples(Dataset):
     def __getitem__(self, key):
         epoch, index = key
         rng = np.random.default_rng([self.args.seed, epoch, index])
-        example = render(self.takes[index], rng, self.timing, self.args.stretch, self.max_note)
+        example = render(self.takes[index], rng, self.timing, self.args.stretch, self.max_note,
+                         self.args.transpose, self.args.edit)
         example = crop_example(example, rng, self.crop, self.timing.context_frames - 1)
         if not example["mask"].any():  # an excerpt before the annotations start: take the take's start instead
-            example = render(self.takes[index], rng, self.timing, self.args.stretch, self.max_note)
+            example = render(self.takes[index], rng, self.timing, self.args.stretch, self.max_note,
+                             self.args.transpose, self.args.edit)
             example = {k: v[:self.timing.context_frames - 1 + self.crop] for k, v in example.items()}
         example["roll"] = example["roll"].astype(np.float32)
         return {name: torch.from_numpy(np.ascontiguousarray(example[name]))
@@ -158,6 +190,10 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--crop-seconds", type=float, default=120)
     parser.add_argument("--stretch", type=float, default=0.1)
+    parser.add_argument("--transpose", type=int, default=0,
+                        help="random shift in [-N, N-1] semitones per excerpt (6 = all 12 keys); 0 = off")
+    parser.add_argument("--edit", type=float, default=0,
+                        help="Lakh-style note deletion and insertion, each up to this share (0.1 as Lakh); 0 = off")
     parser.add_argument("--val-songs", type=int, default=6)
     parser.add_argument("--stop-patience", type=int, default=30)
     parser.add_argument("--clip", type=float, default=0.5)
@@ -186,7 +222,8 @@ def main():
     latest = args.out / "ckpt_latest.pt"
     if latest.exists():
         saved = torch.load(latest, map_location="cpu", weights_only=True)
-        changed = {k: (saved["args"][k], getattr(args, k)) for k in SETTINGS if saved["args"][k] != getattr(args, k)}
+        changed = {k: (saved["args"].get(k, 0), getattr(args, k)) for k in SETTINGS
+                   if saved["args"].get(k, 0) != getattr(args, k)}
         if changed:
             raise SystemExit(f"{latest} was trained with other settings (saved, now): {changed}; use a new --out")
         model.load_state_dict(saved["model"])
